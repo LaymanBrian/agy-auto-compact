@@ -25,10 +25,16 @@ import uuid
 STORES = ("antigravity", "antigravity-cli")
 TRANSCRIPT = (".system_generated", "logs", "transcript.jsonl")
 INTERNAL = "AGY_AUTO_COMPACT_INTERNAL"
+SIDECAR_DATA = "ANTIGRAVITY_EXECUTABLE_DATA_DIR"
+APP_TRANSPORT_REQUIRED = ("antigravity store requires the App sidecar (agentapi --as-user) "
+                          "or agy acp --app-data-dir antigravity --login")
+TRANSPORTS = ("auto", "agentapi", "acp")
+AGENTAPI_IDLE_GRACE_SEC = 3
 DEFAULTS = {
     "enabled": True,
     "minTokens": 150000,
     "immediateTokens": 400000,
+    "immediateGraceSec": 30,
     "minIdleSec": 900,
     "maxIdleSec": 3600,
     "immediateDelaySec": 3,
@@ -40,15 +46,19 @@ DEFAULTS = {
     "claimTtlSec": 360,
     "appDataDirs": ["auto"],
     "agyBin": "",
+    "transport": "auto",
+    "agentapiBin": "",
 }
 ENV = {
     key: "AGY_AUTO_COMPACT_" + re.sub(r"(?<!^)(?=[A-Z])", "_", key).upper()
     for key in DEFAULTS
 }
 ENV["agyBin"] = "AGY_BIN"
+ENV["agentapiBin"] = "AGY_AGENTAPI_BIN"
 CLI_SETTINGS = {
     "min_tokens": "minTokens", "immediate_tokens": "immediateTokens",
     "min_idle": "minIdleSec", "max_idle": "maxIdleSec", "agy_bin": "agyBin",
+    "transport": "transport", "agentapi_bin": "agentapiBin",
 }
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
@@ -117,8 +127,10 @@ def setting(key, value):
         valid = valid and value >= minimum
     if key == "appDataDirs" and valid:
         valid = bool(value) and all(isinstance(item, str) and ID.fullmatch(item) for item in value)
-    if key == "agyBin" and valid:
+    if key in ("agyBin", "agentapiBin") and valid:
         valid = "\0" not in value
+    if key == "transport":
+        valid = valid and value in TRANSPORTS
     if not valid:
         raise ValueError(f"Invalid value for {key}: {value!r}")
     return value
@@ -127,7 +139,7 @@ def setting(key, value):
 def parse_setting(key, raw):
     if key not in DEFAULTS:
         raise ValueError(f"Unknown setting: {key}")
-    if key == "agyBin":
+    if isinstance(DEFAULTS[key], str):
         return setting(key, raw)
     try:
         return setting(key, json.loads(raw))
@@ -151,7 +163,7 @@ def effective_config(stored, args):
     config = {**DEFAULTS, **stored}
     config.update({key: parse_setting(key, os.environ[name])
                    for key, name in ENV.items() if name in os.environ
-                   and not (key == "agyBin" and not os.environ[name])})
+                   and not (key in ("agyBin", "agentapiBin") and not os.environ[name])})
     config.update({key: args[flag] for flag, key in CLI_SETTINGS.items()
                    if args.get(flag) is not None})
     validate_config(config)
@@ -294,11 +306,11 @@ def catalog_roots(gemini, names, overrides=None):
     return sorted(selected), sorted(known | configured | selected)
 
 
-def catalog_rows(store, cid):
+def catalog_rows(store, cid, *, timeout=0.2):
     db = store / "conversation_summaries.db"
     if not db.is_file():
         return [], 0
-    with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as connection:
+    with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=timeout)) as connection:
         connection.row_factory = sqlite3.Row
         if cid:
             return connection.execute(SQL + " WHERE conversation_id = ?", (cid,)).fetchall(), 0
@@ -354,6 +366,10 @@ class Candidate:
         return [self.step_count, self.info.lastStepIndex]
 
 
+def high_context(tokens, config):
+    return 0 < config["immediateTokens"] <= tokens
+
+
 def evaluate(row, store, roots, config, args, now):
     cid = row["conversation_id"]
     if not isinstance(cid, str) or not ID.fullmatch(cid):
@@ -367,6 +383,10 @@ def evaluate(row, store, roots, config, args, now):
         return None, "invalid catalog generation or modification time"
 
     path = transcript_path(store, cid)
+    bypass_idle = args.get("bypass_idle")
+    check_age = not (bypass_idle or args.get("ignore_idle_window"))
+    min_idle = config["minIdleSec"]
+    immediate_idle = min(min_idle, config["immediateGraceSec"])
     try:
         owners = [root for root in roots if transcript_path(root, cid).is_file()]
         if len(owners) != 1:
@@ -384,8 +404,8 @@ def evaluate(row, store, roots, config, args, now):
         if archived:
             return None, "archived"
         idle = now - modified
-        if args.get("command") == "sweep" and not (args.get("conversation") or args.get("bypass_idle")):
-            if idle < config["minIdleSec"]:
+        if check_age and args.get("command") == "sweep" and not args.get("conversation"):
+            if idle < (immediate_idle if config["immediateTokens"] else min_idle):
                 return None, "below minimum idle time"
             if 0 < config["maxIdleSec"] < idle:
                 return None, "past maximum idle time"
@@ -406,11 +426,12 @@ def evaluate(row, store, roots, config, args, now):
         return candidate, "no fresh token measurement"
     if is_compact_input(info.lastUserInput):
         return candidate, "last input was /compact"
-    threshold = config["immediateTokens"] if immediate else config["minTokens"]
-    if (immediate and not threshold) or info.usedTokens < threshold:
+    high = high_context(info.usedTokens, config)
+    enough_tokens = high if immediate else info.usedTokens >= config["minTokens"] or (high and not bypass_idle)
+    if not enough_tokens:
         return candidate, "below token threshold"
-    if not args.get("bypass_idle"):
-        if candidate.idle < config["minIdleSec"]:
+    if check_age:
+        if candidate.idle < (immediate_idle if high else min_idle):
             return candidate, "below minimum idle time"
         if 0 < config["maxIdleSec"] < candidate.idle:
             return candidate, "past maximum idle time"
@@ -509,7 +530,7 @@ def claim(directory, candidate, config):
     return ticket, ""
 
 
-def finish(directory, candidate, ticket, outcome, config):
+def finish(directory, candidate, ticket, outcome, config, detail=""):
     with locked_state(directory) as state:
         records = state["conversations"]
         record = records.get(candidate.key, {})
@@ -524,6 +545,8 @@ def finish(directory, candidate, ticket, outcome, config):
             record["retryAt"] = 0
         else:
             record["retryAt"] = now + config["retryCooldownSec"]
+        if outcome in ("error", "unverified") and detail:
+            record["lastError"] = detail.strip()[:500]
         record.update(status=outcome, finishedAt=now)
         write_object(directory / "state.json", state)
 
@@ -542,7 +565,37 @@ def resolve_agy(override):
     raise ValueError("agy was not found; set AGY_BIN or config agyBin")
 
 
-class AcpError(Exception):
+def select_transport(store, config):
+    """Return (transport, agentapi path), or (None, reason) before claiming."""
+    mode = config["transport"]
+    if mode == "acp":
+        return "acp", None
+    if store.name != "antigravity":
+        if mode == "agentapi":
+            return None, "agentapi targets the antigravity App store; use ACP for this store"
+        return "acp", None
+    in_sidecar = bool(os.environ.get(SIDECAR_DATA))
+    missing_agentapi = "agentapi executable not found; check AGY_AGENTAPI_BIN or the App sidecar PATH"
+    if mode == "agentapi" or in_sidecar:
+        override = config["agentapiBin"]
+        if override:
+            binary = shutil.which(os.path.expanduser(override))
+        else:
+            binary = shutil.which("agentapi") or shutil.which(str(store / "bin/agentapi"))
+        if binary:
+            return "agentapi", binary
+        if mode == "agentapi":
+            return None, missing_agentapi
+    if (store / "antigravity-oauth-token").is_file():
+        return "acp", None
+    return None, missing_agentapi if in_sidecar else APP_TRANSPORT_REQUIRED
+
+
+class CompactionError(Exception):
+    pass
+
+
+class AcpError(CompactionError):
     pass
 
 
@@ -571,7 +624,9 @@ class Acp:
                 remaining = self.deadline - time.monotonic()
                 if remaining <= 0:
                     raise AcpError(f"ACP timed out after {self.timeout:g}s during {method}")
-                for key, _ in self.selector.select(remaining):
+                events = self.selector.select(remaining)
+                # Drain available stderr before interpreting a matching RPC error.
+                for key, _ in sorted(events, key=lambda event: event[0].data != "stderr"):
                     if key.data == "stdin":
                         try:
                             pending = pending[os.write(key.fd, pending):]
@@ -601,7 +656,7 @@ class Acp:
                         raise AcpError("ACP response exceeds the line limit")
                     lines = self.stdout[:line_end].split(b"\n")
                     del self.stdout[:line_end + 1]
-                    result = None
+                    matched, result = False, None
                     for line in lines:
                         try:
                             event = json.loads(line)
@@ -616,10 +671,20 @@ class Acp:
                             continue
                         if type(event.get("id")) is not int or event["id"] != req_id:
                             continue
-                        if pending or "error" in event or not isinstance(event.get("result"), dict):
+                        if pending:
+                            raise AcpError(f"ACP responded before {method} was sent")
+                        if "error" in event:
+                            error = event["error"]
+                            description = (f"{error.get('code')}: {error.get('message')}"
+                                           if isinstance(error, dict) else repr(error))
+                            tail = self.stderr.decode(errors="replace").strip()[-240:]
+                            context = f" (stderr: {tail})" if tail else ""
+                            raise AcpError(f"ACP {method} error {description}{context}")
+                        result = event.get("result")
+                        if "result" not in event or (result is not None and not isinstance(result, dict)):
                             raise AcpError(f"ACP rejected or sent an invalid result for {method}")
-                        result = event["result"]
-                    if result is not None:
+                        matched = True
+                    if matched:
                         return result
         finally:
             if pending:
@@ -648,14 +713,14 @@ def run_acp_compact(agy, candidate, timeout, ready):
         with selectors.DefaultSelector() as selector:
             client = Acp(proc, selector, timeout)
             init = client.request(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-            if init.get("protocolVersion") != 1:
+            if (init or {}).get("protocolVersion") != 1:
                 raise AcpError("Unsupported ACP protocol version")
             client.request(2, "session/load", {"sessionId": candidate.cid, "cwd": str(candidate.cwd),
                                                "mcpServers": []})
             if not ready(client.deadline):
                 return False
             result = client.request(3, "session/prompt", {"sessionId": candidate.cid,
-                                    "prompt": [{"type": "text", "text": "/compact"}]})
+                                    "prompt": [{"type": "text", "text": "/compact"}]}) or {}
             if result.get("stopReason") not in (None, "end_turn"):
                 raise AcpError(f"ACP did not finish /compact ({result['stopReason']!r})")
             return True
@@ -663,19 +728,74 @@ def run_acp_compact(agy, candidate, timeout, ready):
         stop_process(proc)
 
 
+def has_new_checkpoint(candidate):
+    before = max(candidate.info.lastCheckpointStep, candidate.info.lastStepIndex)
+    try:
+        return inspect_transcript(candidate.transcript).lastCheckpointStep > before
+    except OSError:
+        return False
+
+
 def verify_checkpoint(candidate, timeout=5):
     deadline = time.monotonic() + timeout
-    before = max(candidate.info.lastCheckpointStep, candidate.info.lastStepIndex)
     while True:
-        try:
-            if inspect_transcript(candidate.transcript).lastCheckpointStep > before:
-                return True
-        except OSError:
-            pass
+        if has_new_checkpoint(candidate):
+            return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
         time.sleep(min(0.25, remaining))
+
+
+def run_agentapi_compact(agentapi_bin, candidate, timeout, ready):
+    deadline = time.monotonic() + timeout
+    if not ready(deadline):
+        return False
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CompactionError("agentapi timed out before sending /compact")
+    try:
+        result = subprocess.run([agentapi_bin, "send-message", "--as-user", candidate.cid, "/compact"],
+                                timeout=min(30, remaining), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
+                                encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        raise CompactionError("agentapi send-message timed out") from exc
+
+    try:
+        payload = json.loads(result.stdout) if result.stdout.strip() else None
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict) and payload.get("error"):
+        raise CompactionError(str(payload["error"]))
+    if result.returncode:
+        detail = (result.stderr.strip() or result.stdout.strip())[-240:]
+        raise CompactionError(f"agentapi send-message exited with code {result.returncode}"
+                              + (f": {detail}" if detail else ""))
+
+    idle_since = None
+    while time.monotonic() < deadline:
+        if has_new_checkpoint(candidate):
+            return True
+        try:
+            rows, _ = catalog_rows(candidate.store, candidate.cid,
+                                   timeout=max(0, min(0.2, deadline - time.monotonic())))
+        except (OSError, sqlite3.Error):
+            rows = []
+        now = time.monotonic()
+        if len(rows) == 1 and rows[0]["status"] == "CASCADE_RUN_STATUS_IDLE" and rows[0]["not_fully_idle"] == 0:
+            if idle_since is None:
+                idle_since = now
+            elif now - idle_since >= AGENTAPI_IDLE_GRACE_SEC:
+                # The transcript may have been flushed during the catalog read.
+                if has_new_checkpoint(candidate):
+                    return True
+                raise CompactionError("agentapi session returned to idle without a new completed checkpoint")
+        else:
+            idle_since = None
+        if now < deadline:
+            time.sleep(min(0.25, deadline - now))
+    raise CompactionError("agentapi timed out waiting for a new completed checkpoint")
 
 
 def still_eligible(candidate, config, args):
@@ -694,7 +814,7 @@ def still_eligible(candidate, config, args):
             and current.cwd == candidate.cwd)
 
 
-def compact_one(directory, candidate, args, config, agy):
+def compact_one(directory, candidate, args, config, transport, binary):
     if not still_eligible(candidate, config, args):
         return "changed", "catalog or transcript changed before claim"
     ticket, reason = claim(directory, candidate, config)
@@ -702,12 +822,13 @@ def compact_one(directory, candidate, args, config, agy):
         return "skipped", reason
 
     outcome = "changed"
-    detail = "catalog or transcript changed before ACP prompt"
+    detail = "catalog or transcript changed before /compact dispatch"
     try:
         def ready(deadline):
             with locked_state(directory, deadline=deadline) as state:
                 if state is None:
-                    raise AcpError("ACP timed out waiting for the state lock")
+                    label = "ACP" if transport == "acp" else "agentapi"
+                    raise CompactionError(f"{label} timed out waiting for the state lock")
                 record = state["conversations"].get(candidate.key, {})
                 now = time.time()
                 if record.get("ticket") != ticket or record["expiresAt"] <= now:
@@ -716,18 +837,20 @@ def compact_one(directory, candidate, args, config, agy):
                 if record["expiresAt"] < required:
                     record["expiresAt"] = required
                     write_object(directory / "state.json", state)
-            return still_eligible(candidate, config, {**args, "bypass_idle": True})
+            return still_eligible(candidate, config, {**args, "ignore_idle_window": True})
 
         if still_eligible(candidate, config, args):
-            if run_acp_compact(agy, candidate, config["compactTimeoutSec"], ready):
-                if verify_checkpoint(candidate):
+            timeout = config["compactTimeoutSec"]
+            send = run_agentapi_compact if transport == "agentapi" else run_acp_compact
+            if send(binary, candidate, timeout, ready):
+                if transport == "agentapi" or verify_checkpoint(candidate):
                     outcome, detail = "success", "new native checkpoint verified"
                 else:
                     outcome, detail = "unverified", "ACP finished without a new completed checkpoint"
-    except (AcpError, OSError) as exc:
+    except (CompactionError, OSError) as exc:
         outcome, detail = "error", str(exc)
     finally:
-        finish(directory, candidate, ticket, outcome, config)
+        finish(directory, candidate, ticket, outcome, config, detail)
     return outcome, detail
 
 
@@ -739,9 +862,11 @@ def spawn_worker(args):
     )
 
 
-def maybe_schedule_sweep(config, gemini):
+def maybe_schedule_sweep(config, gemini, stores):
     interval = config["sweepIntervalSec"]
     if not interval:
+        return
+    if stores and not any(select_transport(store, config)[0] for store in stores):
         return
     directory = state_dir()
     with locked_state(directory, nonblocking=True) as state:
@@ -788,7 +913,8 @@ def hook_command(event):
         address = hook_transcript(payload)
         gemini = address[0].parent if address else (Path.home() / ".gemini").resolve()
         if event == "session-start-hook":
-            maybe_schedule_sweep(config, gemini)
+            selected, _ = catalog_roots(gemini, config["appDataDirs"])
+            maybe_schedule_sweep(config, gemini, selected)
             return 0
         if (not address or payload.get("fullyIdle") is not True
                 or payload.get("terminationReason") not in NORMAL_STOP
@@ -799,14 +925,13 @@ def hook_command(event):
         selected, _ = catalog_roots(gemini, config["appDataDirs"])
         if store not in selected:
             return 0
-        maybe_schedule_sweep(config, gemini)
-        threshold = config["immediateTokens"]
-        if not threshold:
+        maybe_schedule_sweep(config, gemini, selected)
+        if not config["immediateTokens"] or not select_transport(store, config)[0]:
             return 0
         info = inspect_transcript(transcript_path(store, cid))
         if (info.usageEstablished and not info.alreadyCompacted
                 and info.lastMeaningfulType != "CHECKPOINT" and not is_compact_input(info.lastUserInput)
-                and info.usedTokens >= threshold):
+                and high_context(info.usedTokens, config)):
             spawn_worker(["--gemini-dir", str(gemini), "--app-data-dir", store.name,
                           "--conversation", cid, "--expected-last-step", str(info.lastStepIndex),
                           "--expected-transcript", str(info.snapshot[0]), str(info.snapshot[1]),
@@ -828,13 +953,18 @@ def candidate_reason(candidate, reason, state, config):
 
 def status_command(directory, config, candidates, stores, args):
     state = read_state(directory)
-    recent = [
-        {"conversationId": candidate.cid, "store": candidate.store.name,
-         "usedTokens": candidate.info.usedTokens, "idleSec": int(candidate.idle),
-         "eligibility": candidate_reason(candidate, reason, state, config) or "eligible"}
-        for candidate, reason in candidates if candidate.info.usageEstablished
-        and candidate.info.usedTokens >= config["minTokens"]
-    ]
+    recent = []
+    for candidate, reason in candidates:
+        high = high_context(candidate.info.usedTokens, config)
+        if not candidate.info.usageEstablished or (not high and candidate.info.usedTokens < config["minTokens"]):
+            continue
+        transport, routing_detail = select_transport(candidate.store, config)
+        eligibility = candidate_reason(candidate, reason or (routing_detail if not transport else ""),
+                                       state, config)
+        recent.append({"conversationId": candidate.cid, "store": candidate.store.name,
+                       "usedTokens": candidate.info.usedTokens, "idleSec": int(candidate.idle),
+                       "transport": transport,
+                       "eligibility": eligibility or ("eligible (immediate)" if high else "eligible")})
     history = sorted(state["conversations"].items(),
                      key=lambda item: item[1]["attemptedAt"], reverse=True)[:15]
     if args["json"]:
@@ -857,7 +987,8 @@ def status_command(directory, config, candidates, stores, args):
         print(f"{item['store']}/{item['conversationId']}: {item['usedTokens']:,} tokens, "
               f"idle {item['idleSec']}s — {item['eligibility']}")
     for key, item in history:
-        print(f"Recent attempt {key}: {item['status']}")
+        error = f" — {item['lastError']}" if item.get("lastError") else ""
+        print(f"Recent attempt {key}: {item['status']}{error}")
 
 
 def sweep(directory, config, candidates, stores, args):
@@ -875,6 +1006,7 @@ def sweep(directory, config, candidates, stores, args):
         with locked_state(directory) as current:
             current["lastSweepAt"] = time.time()
             write_object(directory / "state.json", current)
+    routes = {}
     # Use the most recent eligible sessions first, regardless of catalog order.
     for candidate, reason in sorted(candidates, key=lambda item: item[0].idle):
         reason = candidate_reason(candidate, reason, state, config)
@@ -886,12 +1018,18 @@ def sweep(directory, config, candidates, stores, args):
         if acted >= config["maxCompactionsPerRun"]:
             break
         label = f"{candidate.store.name}/{candidate.cid} ({candidate.info.usedTokens:,} tokens)"
+        if candidate.store not in routes:
+            routes[candidate.store] = select_transport(candidate.store, config)
+        transport, routing_detail = routes[candidate.store]
+        if not transport:
+            print(f"{label}: {routing_detail}")
+            continue
         if args["dry_run"]:
             print(f"[dry-run] would compact {label}")
             acted += 1
             continue
-        agy = resolve_agy(config["agyBin"])
-        outcome, detail = compact_one(directory, candidate, args, config, agy)
+        binary = resolve_agy(config["agyBin"]) if transport == "acp" else routing_detail
+        outcome, detail = compact_one(directory, candidate, args, config, transport, binary)
         if outcome not in {"skipped", "changed"}:
             acted += 1
         if outcome in {"error", "unverified"}:
@@ -913,6 +1051,8 @@ def parser():
     for subcommand in (status, run):
         subcommand.add_argument("--gemini-dir", type=Path, default=Path.home() / ".gemini")
         subcommand.add_argument("--app-data-dir", action="append", metavar="DIR")
+        subcommand.add_argument("--transport", choices=TRANSPORTS)
+        subcommand.add_argument("--agentapi-bin", metavar="PATH")
     run.add_argument("--dry-run", action="store_true")
     run.add_argument("--verbose", action="store_true")
     run.add_argument("--conversation", metavar="CID")
