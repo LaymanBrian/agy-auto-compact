@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-auto-compact",
+  "displayName": "Auto Compact",
+  "version": "0.1.0",
+  "description": "Create native checkpoints for high-context Antigravity conversations after a turn or during an idle sweep, without an external scheduler.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Show my auto-compaction status and recent checkpoints.",
+    "Preview which conversations are eligible for compaction.",
+    "Help me enable scheduled idle compaction in Antigravity App."
+  ],
+  "license": "MIT",
+  "author": {
+    "name": "LaymanBrian",
+    "url": "https://github.com/LaymanBrian"
+  },
+  "homepage": "https://github.com/LaymanBrian/agy-auto-compact",
+  "repository": "https://github.com/LaymanBrian/agy-auto-compact",
+  "keywords": ["compaction", "context", "checkpoint", "automation"]
+}
