@@ -50,8 +50,7 @@ class Fixture(unittest.TestCase):
         self.workspace.mkdir()
         self.config_path = self.root / "config.json"
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith("AGY_AUTO_COMPACT_")
-                    and k not in ("AGY_BIN", "AGY_AGENTAPI_BIN", compact.SIDECAR_DATA)}
+                    if not k.startswith("AGY_AUTO_COMPACT_") and k != "AGY_BIN"}
         self.env.update(HOME=str(self.root), AGY_AUTO_COMPACT_STATE_DIR=str(self.state),
                         AGY_AUTO_COMPACT_CONFIG=str(self.config_path))
         env = mock.patch.dict(os.environ, self.env, clear=True)
@@ -67,7 +66,7 @@ class Fixture(unittest.TestCase):
                acp_login=True, **fields):
         store = store or self.app
         store.mkdir(parents=True, exist_ok=True)
-        if store.name == "antigravity" and acp_login:
+        if acp_login:
             (store / "antigravity-oauth-token").touch()
         db = store / "conversation_summaries.db"
         new = not db.exists()
@@ -92,9 +91,9 @@ class Fixture(unittest.TestCase):
     def collect(self, **args):
         return compact.collect(self.gemini, self.config, args)
 
-    def candidate(self, *, acp_login=True):
-        self.insert(acp_login=acp_login)
-        self.transcript()
+    def candidate(self, *, store=None, acp_login=True):
+        self.insert(store=store, acp_login=acp_login)
+        self.transcript(store=store)
         return self.collect()[0][0][0]
 
     def command(self, *args, payload=None, env=None):
@@ -418,13 +417,15 @@ class HooksAndConfigTests(Fixture):
         self.assertIn("triggering generation changed", result.stdout)
         self.assertFalse(self.state.exists())
 
-    def test_app_hooks_defer_when_only_store_has_no_acp_login(self):
-        candidate = self.candidate(acp_login=False)
-        payload = json.dumps(dict(conversationId=candidate.cid, fullyIdle=True, terminationReason="NO_TOOL_CALL",
-                                  transcriptPath=str(candidate.transcript)))
+    def test_hooks_defer_without_acp_login(self):
         with mock.patch.object(compact, "spawn_worker") as spawn:
-            self.call_hook("stop-hook", payload)
-            self.call_hook("session-start-hook", payload)
+            for store in (self.app, self.cli):
+                self.insert(store.name, store=store, acp_login=False)
+                path = self.transcript(store.name, store=store)
+                payload = json.dumps(dict(conversationId=store.name, fullyIdle=True,
+                                          terminationReason="NO_TOOL_CALL", transcriptPath=str(path)))
+                self.call_hook("stop-hook", payload)
+                self.call_hook("session-start-hook", payload)
         spawn.assert_not_called()
         self.assertFalse(self.state.exists())
 
@@ -553,7 +554,7 @@ class ClaimsTests(Fixture):
             return False
 
         with mock.patch.object(compact, "run_acp_compact", side_effect=run):
-            outcome, _ = compact.compact_one(self.state, candidate, {}, self.config, "acp", "agy")
+            outcome, _ = compact.compact_one(self.state, candidate, {}, self.config, "agy")
         self.assertEqual(outcome, "changed")
         record = compact.read_state(self.state)["conversations"][candidate.key]
         self.assertEqual(record["attempts"], 0)
@@ -573,6 +574,8 @@ root = Path(os.environ["FAKE_ACP_ROOT"])
 mode = os.environ["FAKE_ACP_MODE"]
 (root / "pid").write_text(str(os.getpid()))
 assert sys.argv[1:3] == ["acp", "--stdio"], sys.argv
+assert sys.argv[3:] == ["--gemini-dir", os.environ["FAKE_ACP_GEMINI"],
+                        "--app-data-dir", os.environ["FAKE_ACP_STORE"]], sys.argv
 assert os.environ["AGY_AUTO_COMPACT_INTERNAL"] == "1"
 if mode == "timeout":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -631,14 +634,15 @@ for line in sys.stdin:
 
 
 class AcpTests(Fixture):
-    def fake(self, mode):
-        candidate = self.candidate()
+    def fake(self, mode, *, store=None, acp_login=True):
+        candidate = self.candidate(store=store, acp_login=acp_login)
         fake = self.root / "fake-agy"
         fake.write_text(f"#!{sys.executable}\n" + FAKE_ACP, encoding="utf-8")
         fake.chmod(0o755)
         patches = mock.patch.dict(os.environ, {
             "FAKE_ACP_ROOT": str(self.root), "FAKE_ACP_MODE": mode,
             "FAKE_ACP_TRANSCRIPT": str(candidate.transcript),
+            "FAKE_ACP_GEMINI": str(candidate.store.parent), "FAKE_ACP_STORE": candidate.store.name,
         })
         patches.start()
         self.addCleanup(patches.stop)
@@ -658,6 +662,22 @@ class AcpTests(Fixture):
         self.assertIn("new native checkpoint verified", result.stdout)
         self.assertTrue((self.root / "prompted").exists())
         self.assertEqual(compact.read_state(self.state)["conversations"][candidate.key]["status"], "success")
+
+    def test_cli_without_login_does_not_dispatch_then_compacts_on_first_attempt_after_login(self):
+        fake, candidate = self.fake("normal", store=self.cli, acp_login=False)
+        args = ("sweep", "--conversation", candidate.cid, "--agy-bin", str(fake))
+        skipped = self.command(*args)
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        self.assertIn("missing ACP login; run: agy acp --app-data-dir antigravity-cli --login", skipped.stdout)
+        self.assertFalse((self.root / "pid").exists())
+        self.assertFalse(self.state.exists())
+
+        (self.cli / "antigravity-oauth-token").touch()
+        result = self.command(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("new native checkpoint verified", result.stdout)
+        record = compact.read_state(self.state)["conversations"][candidate.key]
+        self.assertEqual((record["status"], record["attempts"]), ("success", 1))
 
     def test_drains_stderr_larger_than_a_pipe(self):
         fake, candidate = self.fake("flood")
@@ -682,7 +702,7 @@ class AcpTests(Fixture):
 
     def test_generation_changes_during_session_load(self):
         fake, candidate = self.fake("new-turn")
-        outcome, _ = compact.compact_one(self.state, candidate, {}, self.config, "acp", str(fake))
+        outcome, _ = compact.compact_one(self.state, candidate, {}, self.config, str(fake))
         self.assertEqual(outcome, "changed")
         self.assertFalse((self.root / "prompted").exists())
         self.assert_reaped()
@@ -691,7 +711,7 @@ class AcpTests(Fixture):
         fake, candidate = self.fake("lock")
         config = {**self.config, "compactTimeoutSec": 0.75}
         start = time.monotonic()
-        outcome, detail = compact.compact_one(self.state, candidate, {}, config, "acp", str(fake))
+        outcome, detail = compact.compact_one(self.state, candidate, {}, config, str(fake))
         self.assertEqual((outcome, detail), ("error", "ACP timed out waiting for the state lock"))
         self.assertLess(time.monotonic() - start, 2)
         self.assertFalse((self.root / "prompted").exists())
@@ -705,7 +725,7 @@ class AcpTests(Fixture):
 
     def test_json_rpc_error_details_are_preserved_in_state_and_status(self):
         fake, candidate = self.fake("authentication")
-        result = self.command("sweep", "--conversation", candidate.cid, "--transport", "acp", "--agy-bin", str(fake))
+        result = self.command("sweep", "--conversation", candidate.cid, "--agy-bin", str(fake))
         self.assertEqual(result.returncode, 1, result.stderr)
         detail = "ACP session/load error -32000: Authentication required (stderr: local auth is unavailable)"
         self.assertIn(detail, result.stdout)
@@ -720,115 +740,28 @@ class AcpTests(Fixture):
         self.assert_reaped()
 
 
-FAKE_AGENTAPI = r"""
-import json
-import os
-from pathlib import Path
-import subprocess
-import sys
-
-assert sys.argv[1:] == ["send-message", "--as-user", "test-cid", "/compact"]
-mode = os.environ["FAKE_AGENTAPI_MODE"]
-path = Path(os.environ["FAKE_AGENTAPI_TRANSCRIPT"])
-if mode == "json-error":
-    print(json.dumps({"error": "App rejected /compact"}))
-elif mode == "exit-json-error":
-    print(json.dumps({"error": "--as-user can only be used by a sidecar"}))
-    sys.exit(3)
-elif mode == "exit":
-    print("could not reach the App", file=sys.stderr)
-    sys.exit(7)
-elif mode == "success":
-    # Return immediately as the real agentapi does; the App flushes later.
-    writer = "import sys, time; time.sleep(0.15); open(sys.argv[1], 'ab').write(sys.argv[2].encode())"
-    with path.open("a") as transcript:
-        transcript.write(json.dumps({"type": "CHECKPOINT", "step_index": 2, "status": "PENDING"}) + "\n")
-    checkpoint = json.dumps({"type": "CHECKPOINT", "step_index": 2, "status": "DONE"}) + "\n"
-    subprocess.Popen([sys.executable, "-c", writer, str(path), checkpoint],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print(json.dumps({"ok": True}))
-"""
-
-
-class AgentapiTests(Fixture):
-    def fake(self, mode):
+class AcpLoginTests(Fixture):
+    def test_app_without_login_reports_hint_and_leaves_existing_state_untouched(self):
         candidate = self.candidate(acp_login=False)
-        fake = self.app / "bin/agentapi"
-        fake.parent.mkdir()
-        fake.write_text(f"#!{sys.executable}\n" + FAKE_AGENTAPI, encoding="utf-8")
-        fake.chmod(0o755)
-        patch = mock.patch.dict(os.environ, {
-            "FAKE_AGENTAPI_MODE": mode, "FAKE_AGENTAPI_TRANSCRIPT": str(candidate.transcript),
-        })
-        patch.start()
-        self.addCleanup(patch.stop)
-        return fake, candidate
+        hint = "missing ACP login; run: agy acp --app-data-dir antigravity --login"
+        state_path = self.state / "state.json"
+        compact.write_object(state_path, {"lastSweepAt": 42, "conversations": {}})
+        before = state_path.read_bytes()
 
-    def test_auto_routing_defers_unauthenticated_app_and_prefers_native_sidecar(self):
-        fake, _ = self.fake("idle")
-        auto = self.config
-        self.assertEqual(compact.select_transport(self.app, auto), (None, compact.APP_TRANSPORT_REQUIRED))
-        self.assertEqual(compact.select_transport(self.cli, auto), ("acp", None))
-        with mock.patch.dict(os.environ, {compact.SIDECAR_DATA: str(self.root), "PATH": str(self.root)}):
-            self.assertEqual(compact.select_transport(self.app, auto), ("agentapi", str(fake)))
-            self.assertEqual(compact.select_transport(self.cli, auto), ("acp", None))
-            mode, reason = compact.select_transport(self.app, {**auto, "agentapiBin": "/not-installed-agentapi"})
-            self.assertIsNone(mode)
-            self.assertIn("agentapi executable not found", reason)
-        (self.app / "antigravity-oauth-token").touch()
-        self.assertEqual(compact.select_transport(self.app, auto), ("acp", None))
-        with mock.patch.dict(os.environ, {compact.SIDECAR_DATA: str(self.root), "PATH": str(fake.parent)}):
-            self.assertEqual(compact.select_transport(self.app, auto), ("agentapi", str(fake)))
-            self.assertEqual(compact.select_transport(self.app, {**auto, "transport": "acp"}), ("acp", None))
-
-    def test_transport_and_agentapi_bin_precedence(self):
-        self.save_settings(transport="acp", agentapiBin="file-agentapi")
-        with mock.patch.dict(os.environ, {"AGY_AUTO_COMPACT_TRANSPORT": "agentapi", "AGY_AGENTAPI_BIN": "env-bin"}):
-            self.assertEqual(compact.load_config({})["agentapiBin"], "env-bin")
-            args = vars(compact.parser().parse_args(["sweep", "--transport", "auto", "--agentapi-bin", "cli-bin"]))
-            config = compact.load_config(args)
-        self.assertEqual((config["transport"], config["agentapiBin"]), ("auto", "cli-bin"))
-
-    def test_outside_sweep_defers_without_claim_then_sidecar_verifies_async_checkpoint(self):
-        fake, candidate = self.fake("success")
-        result = self.command("sweep", "--conversation", candidate.cid, "--agy-bin", "/must-not-run-ACP")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(compact.APP_TRANSPORT_REQUIRED, result.stdout)
-        self.assertFalse(self.state.exists())
-        with mock.patch.dict(os.environ, {compact.SIDECAR_DATA: str(self.root)}):
-            result = self.command("sweep", "--conversation", candidate.cid, "--agentapi-bin", str(fake),
-                                  "--agy-bin", "/must-not-run-ACP")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("new native checkpoint verified", result.stdout)
-        record = compact.read_state(self.state)["conversations"][candidate.key]
-        self.assertEqual((record["status"], record["attempts"]), ("success", 1))
-        self.assertTrue(compact.has_new_checkpoint(candidate))
-
-    def test_agentapi_preserves_json_error_and_reports_nonzero_exit(self):
-        fake, candidate = self.fake("json-error")
-        expectations = {
-            "json-error": "App rejected /compact",
-            "exit-json-error": "--as-user can only be used by a sidecar",
-            "exit": "agentapi send-message exited with code 7: could not reach the App",
-        }
-        for mode, detail in expectations.items():
-            with self.subTest(mode=mode), mock.patch.dict(os.environ, {"FAKE_AGENTAPI_MODE": mode}):
-                with self.assertRaises(compact.CompactionError) as failure:
-                    compact.run_agentapi_compact(str(fake), candidate, 2, lambda deadline: True)
-                self.assertEqual(str(failure.exception), detail)
-
-    def test_agentapi_reports_idle_without_checkpoint_before_deadline(self):
-        fake, candidate = self.fake("idle")
-        start = time.monotonic()
-        with self.assertRaisesRegex(compact.CompactionError, "returned to idle without a new completed checkpoint"):
-            compact.run_agentapi_compact(str(fake), candidate, 8, lambda deadline: True)
-        self.assertLess(time.monotonic() - start, 6)
-
-    def test_agentapi_does_not_dispatch_when_ready_rejects_generation(self):
-        fake, candidate = self.fake("success")
-        with mock.patch.object(subprocess, "run") as dispatch:
-            self.assertFalse(compact.run_agentapi_compact(str(fake), candidate, 2, lambda deadline: False))
-        dispatch.assert_not_called()
+        status = self.command("status", "--json")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        report = json.loads(status.stdout)
+        self.assertEqual(report["stores"][0]["acpLoginHint"], hint)
+        self.assertEqual(report["candidates"][0]["eligibility"], hint)
+        for flags in ((), ("--dry-run",), ("--conversation", candidate.cid)):
+            with self.subTest(flags=flags):
+                result = self.command("sweep", "--agy-bin", "/must-not-run-ACP", *flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(hint, result.stdout)
+                self.assertEqual(state_path.read_bytes(), before)
+        self.assertEqual(compact.compact_one(self.state, candidate, {}, self.config, "/must-not-run-ACP"),
+                         ("skipped", hint))
+        self.assertEqual(state_path.read_bytes(), before)
 
 
 class PackageTests(unittest.TestCase):
